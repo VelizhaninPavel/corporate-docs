@@ -1,9 +1,7 @@
-import argparse
 from statistics import mean
 from time import perf_counter
-from typing import get_args
 
-from app.services import RagServices, SearchMode, ServiceError
+from app.services import RagServices, ServiceError
 
 
 CASES = (
@@ -55,14 +53,13 @@ CASES = (
 )
 
 
-def measure(services: RagServices, mode: SearchMode) -> None:
-    print(f"\nРежим: {mode}", flush=True)
-    services.search(CASES[0][0], mode=mode)  # Warm up instead of timing model initialization.
+def measure(services: RagServices) -> None:
+    services.search(CASES[0][0])  # Warm up instead of timing model initialization.
     ranks = []
     durations = []
     for question, document, point in CASES:
         started = perf_counter()
-        hits = services.search(question, mode=mode)
+        hits = services.search(question)
         elapsed = perf_counter() - started
         rank = next(
             (rank for rank, hit in enumerate(hits, 1)
@@ -85,14 +82,8 @@ def measure(services: RagServices, mode: SearchMode) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Сравнение режимов поиска на контрольных вопросах")
-    modes = get_args(SearchMode)
-    parser.add_argument("--mode", choices=(*modes, "all"), default="all")
-    args = parser.parse_args()
-    services = RagServices()
     try:
-        for mode in modes if args.mode == "all" else (args.mode,):
-            measure(services, mode)
+        measure(RagServices())
     except ServiceError as error:
         print(f"Проверка остановлена: {error}")
         return 1

@@ -3,7 +3,6 @@ import os
 import re
 from dataclasses import asdict
 from hashlib import sha256
-from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -13,7 +12,6 @@ from app.glossary import expand_for_bm25
 from app.ranking import rerank, sparse_vectors
 from app.regulations import Fragment
 
-SearchMode = Literal["dense", "hybrid", "hybrid_rerank"]
 POINT_REFERENCE = re.compile(r"\b(?:п\.|пункт(?:а|у|е|ом)?)\s*(\d+(?:\.\d+)+)(?![\d.])", re.IGNORECASE)
 
 
@@ -125,31 +123,26 @@ class RagServices:
             },
         )
 
-    def search(self, question: str, *, limit: int = 5, mode: SearchMode = "dense") -> list[dict]:
+    def search(self, question: str, *, limit: int = 5) -> list[dict]:
         collection = request_json(self.collection_url, allow_missing=True)
         if collection is None:
             raise ServiceError("Коллекция Qdrant ещё не создана. Сначала запусти импорт.")
         params = collection["result"]["config"]["params"]
-        has_named_dense = "dense" in params["vectors"]
-        if mode != "dense" and not (has_named_dense and "bm25" in (params.get("sparse_vectors") or {})):
+        if "dense" not in params["vectors"] or "bm25" not in (params.get("sparse_vectors") or {}):
             raise ServiceError("В коллекции нет гибридного индекса. Выбери новую коллекцию и запусти импорт.")
 
         conditions = [{"key": "embedding_model", "match": {"value": self.embedding_model}}]
-        dense_query = {"query": self.embed([question])[0]}
-        if has_named_dense:
-            dense_query["using"] = "dense"
-        pool = max(limit, 15) if mode == "hybrid_rerank" else limit
-        lexical = None
-        if mode != "dense":
-            try:
-                lexical = sparse_vectors([expand_for_bm25(question)], query=True)[0]
-            except Exception as error:
-                raise ServiceError(f"Не удалось вычислить BM25 для вопроса: {error}") from error
+        dense_query = {"query": self.embed([question])[0], "using": "dense"}
+        pool = max(limit, 15)
+        try:
+            lexical = sparse_vectors([expand_for_bm25(question)], query=True)[0]
+        except Exception as error:
+            raise ServiceError(f"Не удалось вычислить BM25 для вопроса: {error}") from error
 
         def query_points(required: list[dict]) -> list[dict]:
             filters = {"must": required}
             query = {**dense_query, "filter": filters, "limit": pool}
-            if lexical and lexical["indices"]:
+            if lexical["indices"]:
                 prefetch_limit = max(pool, 20)
                 query = {
                     "prefetch": [
@@ -167,16 +160,14 @@ class RagServices:
                 for point in result["result"]["points"]
             ]
 
-        references = set(POINT_REFERENCE.findall(question)) if mode != "dense" else set()
+        references = set(POINT_REFERENCE.findall(question))
         hits = []
         if len(references) == 1:
             conditions_for_point = [*conditions, {"key": "point", "match": {"value": references.pop()}}]
             hits = query_points(conditions_for_point)
         if not hits:
             hits = query_points(conditions)
-        if mode == "hybrid_rerank":
-            try:
-                hits = rerank(question, hits)
-            except Exception as error:
-                raise ServiceError(f"Не удалось пересортировать результаты: {error}") from error
-        return hits[:limit]
+        try:
+            return rerank(question, hits)[:limit]
+        except Exception as error:
+            raise ServiceError(f"Не удалось пересортировать результаты: {error}") from error
