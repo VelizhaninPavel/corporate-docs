@@ -27,6 +27,10 @@ class SearchHit(BaseModel):
     text: str
     score: float
     rerank_score: float
+    document_id: str | None = None
+    page: int | None = None
+    source_url: str | None = None
+    departments: list[str] = Field(default_factory=list)
 
 
 @app.post("/search", response_model=list[SearchHit], response_model_exclude_unset=True)

@@ -2,6 +2,7 @@
 __pycache__/
 .env
 data/
+docs/
 models/
 qdrant_storage/
 *.gguf
