@@ -1,0 +1,10 @@
+python-docx
+sentence-transformers
+numpy
+qdrant-client
+fastembed
+psycopg[binary]
+python-dotenv
+pytest
+snowballstemmer
+sentencepiece
