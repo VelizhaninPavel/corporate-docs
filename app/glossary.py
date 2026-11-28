@@ -2,6 +2,9 @@ import re
 from functools import cache
 from pathlib import Path
 
+from py_rust_stemmers import SnowballStemmer
+
+STEMMER = SnowballStemmer("russian")
 
 PROJECT_MANAGER = re.compile(
     r"\b(?:проджект[\s-]*менеджер\w*|project[\s-]*manager\w*|менеджер\w*\s+проект\w*)\b",
@@ -14,7 +17,29 @@ def expand_role_query(text: str) -> str:
         text += "\nРП руководитель проекта"
         if re.search(r"\bподключ\w*", text, re.IGNORECASE):
             text += " назначение руководителя проекта"
-    return text
+    words = stem_phrase(text)
+    aliases = {
+        name for phrase, name in glossary_query_phrases()
+        if any(words[index:index + len(phrase)] == phrase for index in range(len(words) - len(phrase) + 1))
+    }
+    return "\n".join((text, *sorted(aliases)))
+
+
+def stem_phrase(text: str) -> tuple[str, ...]:
+    return tuple(STEMMER.stem_word(word) for word in re.findall(r"[^\W_]+", text.casefold().replace("ё", "е")))
+
+
+@cache
+def glossary_query_phrases() -> set[tuple[tuple[str, ...], str]]:
+    glossary, _ = load_glossary()
+    phrases = set()
+    for names, meaning in set(glossary.values()):
+        phrase = stem_phrase(meaning)
+        if len(phrase) >= 2:
+            phrases.add((phrase, names))
+        if len(phrase) >= 3 and phrase[-1] == STEMMER.stem_word("проекта"):
+            phrases.add((phrase[:-1], names))
+    return phrases
 
 
 @cache

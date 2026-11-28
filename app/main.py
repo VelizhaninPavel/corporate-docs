@@ -1,13 +1,31 @@
+from asyncio import to_thread
+from contextlib import asynccontextmanager
+from threading import Event, Thread
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.chat import resolve_search_scope, router as chat_router
+from app.mail_worker import run_mail_worker
+from app.quality_reply import router as quality_router
 from app.services import RagServices, ServiceError
 
-app = FastAPI(title="Поиск по корпоративным документам")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    stop = Event()
+    worker = Thread(target=run_mail_worker, args=(stop,), name="quality-mail", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        await to_thread(worker.join, 10)
+
+
+app = FastAPI(title="Поиск по корпоративным документам", lifespan=lifespan)
 app.include_router(chat_router)
+app.include_router(quality_router)
 
 
 @app.get("/health")

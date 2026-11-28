@@ -1,4 +1,16 @@
 services:
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+    environment:
+      MP_DATABASE: /data/mailpit.db
+      MP_IGNORE_DUPLICATE_IDS: "true"
+      MP_SMTP_DISABLE_RDNS: "true"
+    volumes:
+      - mailpit_data:/data
   qdrant:
     image: qdrant/qdrant:v1.16.3
     ports:
@@ -22,5 +34,6 @@ services:
       retries: 10
 
 volumes:
+  mailpit_data:
   qdrant_data:
   chat_postgres_data:

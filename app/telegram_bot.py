@@ -9,9 +9,12 @@ from pathlib import Path
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import UUID
 
+import psycopg
 from dotenv import load_dotenv
 
+from app import dialog_store as store
 from app.chat_intents import BOT_HELP, BOT_INTRO, formal_address, intro_reply, is_empty_turn
 
 
@@ -52,6 +55,25 @@ class ApiError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+
+
+class TelegramConversations(dict[int, str]):
+    def __init__(self):
+        try:
+            with store.connect() as conn:
+                super().__init__(store.load_telegram_conversations(conn))
+        except psycopg.Error:
+            raise ApiError("PostgreSQL") from None
+
+    def __setitem__(self, chat_id: int, conversation_id: str) -> None:
+        if self.get(chat_id) == conversation_id:
+            return
+        try:
+            with store.connect() as conn:
+                store.save_telegram_conversation(conn, chat_id, UUID(conversation_id))
+        except (psycopg.Error, ValueError):
+            raise ApiError("PostgreSQL") from None
+        super().__setitem__(chat_id, conversation_id)
 
 
 def post_json(url: str, payload: dict, *, service: str, timeout: int) -> dict:
@@ -156,7 +178,7 @@ def build_menu(reply: dict) -> Menu | None:
         return None
     if reply["status"] == "offer_escalation":
         choices = [
-            ("Передать вопрос?", {"action": "confirm_escalation"}),
+            ("Да", {"action": "confirm_escalation"}),
             ("Отмена", {"action": "decline_escalation"}),
         ]
     elif reply["status"] == "clarify":
@@ -266,9 +288,12 @@ def handle_update(
         return
     command = text.split(maxsplit=1)[0].split("@", 1)[0]
     if command == "/new":
-        conversations.pop(chat_id, None)
-        clear_menu(telegram, menus, chat_id)
-        telegram.send(chat_id, "Начат новый диалог. Задайте вопрос по регламентам.")
+        if conversation_id := conversations.get(chat_id):
+            request_chat(telegram, chat_api_url, chat_id, {
+                "conversation_id": conversation_id, "action": "reset",
+            }, conversations, menus)
+        else:
+            telegram.send(chat_id, "Начат новый диалог. Задайте вопрос по регламентам.")
         return
     introduction = intro_reply(text)
     if command in {"/start", "/help"} or introduction:
@@ -284,9 +309,10 @@ def handle_update(
     request_chat(telegram, chat_api_url, chat_id, payload, conversations, menus)
 
 
-def poll(telegram: Telegram, chat_api_url: str) -> int:
+def poll(telegram: Telegram, chat_api_url: str, conversations: dict[int, str] | None = None) -> int:
     offset = 0
-    conversations: dict[int, str] = {}
+    if conversations is None:
+        conversations = {}
     menus: dict[int, Menu] = {}
     while True:
         try:
@@ -340,7 +366,7 @@ def main() -> int:
         except ApiError as error:
             LOGGER.warning("Не удалось обновить меню команд. %s", error)
         LOGGER.info("Бот @%s подключён. Ожидаю сообщения в приватном чате.", profile["username"])
-        return poll(telegram, chat_api_url)
+        return poll(telegram, chat_api_url, TelegramConversations())
     except ApiError as error:
         LOGGER.error("Не удалось подключить бота. %s", error)
         return 1
