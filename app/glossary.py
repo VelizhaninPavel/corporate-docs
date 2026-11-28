@@ -3,6 +3,20 @@ from functools import cache
 from pathlib import Path
 
 
+PROJECT_MANAGER = re.compile(
+    r"\b(?:проджект[\s-]*менеджер\w*|project[\s-]*manager\w*|менеджер\w*\s+проект\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def expand_role_query(text: str) -> str:
+    if PROJECT_MANAGER.search(text):
+        text += "\nРП руководитель проекта"
+        if re.search(r"\bподключ\w*", text, re.IGNORECASE):
+            text += " назначение руководителя проекта"
+    return text
+
+
 @cache
 def load_glossary() -> tuple[dict[str, tuple[str, str]], re.Pattern[str]]:
     aliases = {}

@@ -18,6 +18,24 @@ class Clarification(BaseModel):
     answer: str
 
 
+class RequiredCondition(BaseModel):
+    text: str
+    source_key: tuple[str, str | None, int | None]
+    source_text: str
+
+
+class AnsweredQuestion(BaseModel):
+    question: str
+    answer: str
+    sources: list[str] = Field(default_factory=list)
+    department: str | None = None
+    details: list[Clarification] = Field(default_factory=list)
+    point_documents: dict[str, str] = Field(default_factory=dict)
+    focus: str | None = None
+    overview: bool = False
+    detailed: bool = False
+
+
 class DialogState(BaseModel):
     question: str | None = None
     details: list[Clarification] = Field(default_factory=list)
@@ -25,12 +43,18 @@ class DialogState(BaseModel):
     clarification_count: int = 0
     pending_point: str | None = None
     pending_options: list[str] = Field(default_factory=list)
+    pending_choice_id: UUID | None = None
     last_prompt: str | None = None
     last_reply: str | None = None
     pending_department: bool = False
     department_hint: str | None = None
+    pending_condition: RequiredCondition | None = None
     awaiting_consent: bool = False
     last_ticket_id: UUID | None = None
+    previous: AnsweredQuestion | None = None
+    focus: str | None = None
+    overview: bool = False
+    detailed: bool = False
 
     def context(self) -> list[str]:
         return [f"{detail.prompt} Ответ сотрудника: {detail.answer}" for detail in self.details]

@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
-from app.chat import router as chat_router
+from app.chat import resolve_search_scope, router as chat_router
 from app.services import RagServices, ServiceError
 
 app = FastAPI(title="Поиск по корпоративным документам")
@@ -36,6 +36,10 @@ class SearchHit(BaseModel):
 @app.post("/search", response_model=list[SearchHit], response_model_exclude_unset=True)
 def search(request: SearchRequest):
     try:
-        return RagServices().search(request.question, limit=request.limit)
+        services = RagServices()
+        scope = resolve_search_scope(services, request.question, semantic=False)
+        if scope.unresolved:
+            return []
+        return services.search(request.question, limit=request.limit, department=scope.department)
     except ServiceError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error

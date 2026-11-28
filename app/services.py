@@ -3,14 +3,16 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from typing import TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
 
 from py_rust_stemmers import SnowballStemmer
+from pydantic import BaseModel, ValidationError
 
-from app.glossary import expand_for_bm25
+from app.glossary import expand_for_bm25, expand_role_query
 from app.ranking import rerank, sparse_vectors
 from app.regulations import Fragment
 
@@ -24,7 +26,12 @@ COMPARISON_SEPARATOR = re.compile(r"\s+(?:с|со|против|и)\s+", re.IGNOR
 QUESTION_SEPARATOR = re.compile(
     r"[,;]?\s+(?:и|а)\s+(?=(?:кто|что|как|когда|где|какой|какие|сколько)\b)", re.IGNORECASE
 )
-PAYLOAD_FIELDS = ["document", "section", "point", "text", "document_id", "page", "source_url", "departments"]
+PAYLOAD_FIELDS = [
+    "document", "section", "point", "text", "document_id", "page", "source_url", "departments", "scope_revision",
+]
+DEFAULT_CHAT_MODEL = "hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M"
+ModelResponse = TypeVar("ModelResponse", bound=BaseModel)
+NUMBERED_HEADING = re.compile(r"^\s*(\d+(?:\.\d+)*)\.?(?=\s|$)")
 STEMMER = SnowballStemmer("russian")
 GENERIC_SCOPE_WORDS = {
     STEMMER.stem_word(word)
@@ -47,7 +54,9 @@ class SearchContext:
 
 
 def scope_terms(text: str) -> set[str]:
-    words = re.findall(r"[^\W\d_]{3,}", text.casefold().replace("ё", "е"))
+    words = re.findall(r"[^\W\d_]{2,}", text.casefold().replace("ё", "е"))
+    short_stopwords = {"во", "до", "за", "из", "на", "не", "об", "от", "по", "со", "то", "ли", "же", "бы", "мы", "вы", "он"}
+    words = [word for word in words if word not in short_stopwords]
     return {STEMMER.stem_word(word) for word in words} - GENERIC_SCOPE_WORDS
 
 
@@ -61,6 +70,19 @@ def scope_score(hit: dict, terms: set[str]) -> int:
 
 def document_key(hit: dict) -> str:
     return hit.get("document_id") or hit["document"]
+
+
+def belongs_to_number(hit: dict, number: str) -> bool:
+    point = hit.get("point")
+    if point and (point == number or point.startswith(f"{number}.")):
+        return True
+    section = NUMBERED_HEADING.match(hit.get("section") or "")
+    return bool(section and (section[1] == number or section[1].startswith(f"{number}.")))
+
+
+def number_order(value: str | None) -> tuple[int, ...]:
+    match = NUMBERED_HEADING.match(value or "")
+    return tuple(map(int, match[1].split("."))) if match else ()
 
 
 class ServiceError(RuntimeError):
@@ -86,6 +108,33 @@ def request_json(
     return result
 
 
+def chat_model() -> str:
+    return os.getenv("OLLAMA_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+
+
+def model_decision(
+    ollama_url: str, instructions: str, data: dict, schema: dict, response_type: type[ModelResponse],
+    *, context_tokens: int = 4096, reply_tokens: int = 640,
+) -> ModelResponse:
+    # The YandexGPT GGUF chat template renders user messages only.
+    prompt = f"{instructions}\n\nДанные для проверки (JSON):\n{json.dumps(data, ensure_ascii=False)}"
+    result = request_json(
+        f"{ollama_url}/api/chat",
+        method="POST",
+        payload={
+            "model": chat_model(),
+            "stream": False,
+            "format": schema,
+            "options": {"temperature": 0, "num_ctx": context_tokens, "num_predict": reply_tokens},
+            "messages": [{"role": "user", "content": prompt}],
+        },
+    )
+    try:
+        return response_type.model_validate_json(result["message"]["content"])
+    except (KeyError, TypeError, ValidationError) as error:
+        raise ValueError("Модель вернула некорректный формат ответа.") from error
+
+
 class RagServices:
     def __init__(self) -> None:
         self.ollama_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -95,11 +144,15 @@ class RagServices:
         self.collection_url = f"{qdrant_url}/collections/{quote(collection, safe='')}"
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        result = request_json(
-            f"{self.ollama_url}/api/embed",
-            method="POST",
-            payload={"model": self.embedding_model, "input": texts, "truncate": False},
-        )
+        url = f"{self.ollama_url}/api/embed"
+        payload = {"model": self.embedding_model, "input": texts, "truncate": False}
+        try:
+            result = request_json(url, method="POST", payload=payload)
+        except ServiceError as error:
+            if not isinstance(error.__cause__, HTTPError) or error.__cause__.code != 500:
+                raise
+            # Retry the same embedding model if its GPU runner failed to load.
+            result = request_json(url, method="POST", payload={**payload, "options": {"num_gpu": 0}})
         vectors = result.get("embeddings")
         if (
             not isinstance(vectors, list)
@@ -120,19 +173,37 @@ class RagServices:
                     "sparse_vectors": {"bm25": {"modifier": "idf"}},
                 },
             )
+            self.ensure_department_index()
             return
         params = current["result"]["config"]["params"]
         dense = params["vectors"].get("dense", {})
         bm25 = (params.get("sparse_vectors") or {}).get("bm25", {})
         if dense.get("size") != size or dense.get("distance") != "Cosine" or bm25.get("modifier") != "idf":
-            raise ServiceError("Коллекция несовместима с гибридным индексом. Укажи новое имя QDRANT_COLLECTION.")
+            raise ServiceError("Коллекция несовместима с гибридным индексом. Укажите новое имя QDRANT_COLLECTION.")
+        if "departments" not in current["result"].get("payload_schema", {}):
+            self.ensure_department_index()
 
-    def index_document(self, fragments: list[Fragment]) -> bool:
+    def ensure_department_index(self) -> None:
+        request_json(
+            f"{self.collection_url}/index?wait=true", method="PUT",
+            payload={"field_name": "departments", "field_schema": "keyword"},
+        )
+
+    def indexed_departments(self, document_id: str, scope_revision: str) -> tuple[str, ...] | None:
+        point_id = uuid5(NAMESPACE_URL, f"regulations/{self.embedding_model}/{document_id}/0")
+        result = request_json(f"{self.collection_url}/points/{point_id}", allow_missing=True)
+        payload = ((result or {}).get("result") or {}).get("payload") or {}
+        if payload.get("scope_revision") == scope_revision:
+            return tuple(payload.get("departments") or [])
+        return None
+
+    def index_document(self, fragments: list[Fragment], *, scope_revision: str | None = None) -> bool:
         document_id = fragments[0].document_id or f"file:{fragments[0].document}"
         search_texts = [fragment.search_text() for fragment in fragments]
         lexical_texts = [expand_for_bm25(text) for text in search_texts]
         revision_data = json.dumps(
-            {"fragments": [asdict(fragment) for fragment in fragments], "lexical": lexical_texts},
+            {"fragments": [asdict(fragment) for fragment in fragments], "lexical": lexical_texts,
+             "scope_revision": scope_revision},
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -170,6 +241,7 @@ class RagServices:
                     "document_id": document_id,
                     "revision": revision,
                     "embedding_model": self.embedding_model,
+                    "scope_revision": scope_revision,
                 },
             }
             for number, (fragment, vector, lexical) in enumerate(
@@ -199,13 +271,105 @@ class RagServices:
     def check_search_collection(self) -> None:
         collection = request_json(self.collection_url, allow_missing=True)
         if collection is None:
-            raise ServiceError("Коллекция Qdrant ещё не создана. Сначала запусти импорт.")
+            raise ServiceError("Коллекция Qdrant ещё не создана. Сначала запустите импорт.")
         params = collection["result"]["config"]["params"]
         if "dense" not in params["vectors"] or "bm25" not in (params.get("sparse_vectors") or {}):
-            raise ServiceError("В коллекции нет гибридного индекса. Выбери новую коллекцию и запусти импорт.")
+            raise ServiceError("В коллекции нет гибридного индекса. Выберите новую коллекцию и запустите импорт.")
 
-    def search(self, question: str, *, limit: int = 5) -> list[dict]:
-        return self.search_context(question, limit=limit).hits
+    def search(self, question: str, *, limit: int = 5, department: str | None = None) -> list[dict]:
+        return self.search_context(question, limit=limit, department=department).hits
+
+    def scroll_metadata(self, conditions: list[dict], fields: list[str]):
+        payload = {
+            "filter": {"must": conditions}, "limit": 128, "with_payload": fields, "with_vector": False,
+        }
+        while True:
+            result = request_json(f"{self.collection_url}/points/scroll", method="POST", payload=payload)
+            data = result["result"]
+            yield from data["points"]
+            offset = data.get("next_page_offset")
+            if offset is None:
+                return
+            payload["offset"] = offset
+
+    def department_options(self) -> list[str]:
+        conditions = [{"key": "embedding_model", "match": {"value": self.embedding_model}}]
+        limit = 256
+        try:
+            result = request_json(
+                f"{self.collection_url}/facet", method="POST",
+                payload={"key": "departments", "limit": limit, "exact": True, "filter": {"must": conditions}},
+            )
+            hits = result["result"]["hits"]
+            if len(hits) < limit:
+                return sorted(hit["value"] for hit in hits)
+        except ServiceError as error:
+            if not isinstance(error.__cause__, HTTPError) or error.__cause__.code != 400:
+                raise
+            # Collections created before the keyword index support scrolling instead.
+        return sorted({
+            name
+            for row in self.scroll_metadata(conditions, ["departments"])
+            for name in row["payload"].get("departments", [])
+        })
+
+    def search_filters(self, department: str | None) -> list[dict]:
+        conditions = [{"key": "embedding_model", "match": {"value": self.embedding_model}}]
+        if department:
+            conditions.append({"key": "departments", "match": {"value": department}})
+        return conditions
+
+    def section_fragments(
+        self, number: str, *, document: str | None = None, scope: str = "", department: str | None = None,
+    ) -> tuple[list[dict], list[str]]:
+        self.check_search_collection()
+        conditions = self.search_filters(department)
+        if document:
+            conditions.append({"key": "document", "match": {"value": document}})
+        metadata = [field for field in PAYLOAD_FIELDS if field != "text"]
+        groups: dict[str, list[dict]] = {}
+        for row in self.scroll_metadata(conditions, metadata):
+            hit = row["payload"]
+            if belongs_to_number(hit, number):
+                groups.setdefault(document_key(hit), []).append(row)
+        if not document and scope and groups:
+            scores = {key: scope_score(rows[0]["payload"], scope_terms(scope)) for key, rows in groups.items()}
+            best = max(scores.values())
+            if best:
+                groups = {key: rows for key, rows in groups.items() if scores[key] == best}
+        if len(groups) != 1:
+            return [], sorted(rows[0]["payload"]["document"] for rows in groups.values())
+        ids = [row["id"] for row in next(iter(groups.values()))]
+        fragments = []
+        for start in range(0, len(ids), 128):
+            result = request_json(
+                f"{self.collection_url}/points", method="POST",
+                payload={"ids": ids[start:start + 128], "with_payload": PAYLOAD_FIELDS, "with_vector": False},
+            )
+            fragments.extend(row["payload"] for row in result["result"])
+        fragments.sort(key=lambda hit: (
+            number_order(hit.get("point") or hit.get("section")),
+            bool(hit.get("point")),
+            not bool(hit.get("point") and hit["text"].startswith(hit["point"])),
+            hit.get("page") or 0,
+        ))
+        return fragments, []
+
+    def document_outline(self, hit: dict) -> dict | None:
+        conditions = [{"key": "embedding_model", "match": {"value": self.embedding_model}}]
+        key = "document_id" if hit.get("document_id") else "document"
+        conditions.append({"key": key, "match": {"value": hit[key]}})
+        titles = {
+            row["payload"]["section"]
+            for row in self.scroll_metadata(conditions, ["section"])
+            if row["payload"].get("section")
+        }
+        if not titles:
+            return None
+        return {
+            **hit, "section": "Структура регламента", "point": None, "page": None,
+            "text": "\n".join(sorted(titles, key=lambda title: (number_order(title), title))),
+        }
 
     def search_context(
         self,
@@ -214,22 +378,15 @@ class RagServices:
         limit: int = 5,
         details: tuple[str, ...] = (),
         point_documents: dict[str, str] | None = None,
-        department_hint: str | None = None,
+        department: str | None = None,
     ) -> SearchContext:
         self.check_search_collection()
-        conditions = [{"key": "embedding_model", "match": {"value": self.embedding_model}}]
+        conditions = self.search_filters(department)
         references = list(POINT_REFERENCE.finditer(question))
         comparison = bool(COMPARISON.search(question))
         if not references:
             search_question = "\n".join((question, *details))
-            hits = self.hybrid_search(search_question, conditions, max(limit, 15) if department_hint else limit)
-            if department_hint:
-                terms = scope_terms(department_hint)
-                scores = [scope_score(hit, terms) for hit in hits]
-                best = max(scores, default=0)
-                if best:
-                    hits = [hit for hit, score in zip(hits, scores) if score == best]
-            return SearchContext(hits[:limit], comparison=comparison)
+            return SearchContext(self.hybrid_search(search_question, conditions, limit), comparison=comparison)
 
         lookup = (
             len(references) == 1
@@ -255,17 +412,17 @@ class RagServices:
             if not any(scores) and index == 0 and not lookup:
                 scores = [scope_score(hit, scope_terms(question[:reference.start()])) for hit in hits]
             best = max(scores, default=0)
-            if best:
-                hits = [hit for hit, score in zip(hits, scores) if score == best]
-            elif point_documents and reference[1] in point_documents:
+            if point_documents and reference[1] in point_documents:
                 hits = [hit for hit in hits if hit["document"] == point_documents[reference[1]]]
                 best = int(bool(hits))
+            elif best:
+                hits = [hit for hit, score in zip(hits, scores) if score == best]
             documents = {document_key(hit): hit["document"] for hit in hits}
             if len(documents) > 1:
                 return SearchContext(
                     hits[:limit], ambiguous_point=reference[1], document_options=sorted(documents.values()),
                 )
-            if not hits or ((lookup or comparison) and terms and not best):
+            if not hits or (terms and not best and (comparison or (lookup and not department))):
                 missing = True
                 continue
             exact_hits.append(hits[0])
@@ -316,6 +473,7 @@ class RagServices:
             payload["offset"] = offset
 
     def hybrid_search(self, question: str, conditions: list[dict], limit: int) -> list[dict]:
+        question = expand_role_query(question)
         dense_query = {"query": self.embed([question])[0], "using": "dense"}
         pool = max(limit, 15)
         try:
